@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from sqlmodel import Session, select
 
 from ..db import get_session
-from ..llm.client import LLMNotConfigured
+from ..llm.client import LLMCallFailed, LLMNotConfigured
 from ..llm.cover_letter import draft_cover_letter
 from ..models import Application, AppState, Job, StatusEvent, UserProfile, utcnow
 from ..schemas import UserProfileData
@@ -138,6 +138,11 @@ def _generate_letter_internal(
     except LLMNotConfigured as exc:
         transition(session, app, AppState.selected, note="LLM not configured")
         raise HTTPException(503, str(exc))
+    except LLMCallFailed as exc:
+        # Same rollback as above: leaving it in `drafting` with no letter would
+        # strand the application in a state the review queue can't act on.
+        transition(session, app, AppState.selected, note="LLM call failed")
+        raise HTTPException(502, str(exc))
 
     history = list(app.cover_letter_history or [])
     if app.cover_letter:

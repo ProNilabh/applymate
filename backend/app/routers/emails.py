@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from sqlmodel import Session, select
 
 from ..db import get_session
-from ..llm.client import LLMNotConfigured
+from ..llm.client import LLMCallFailed, LLMNotConfigured
 from ..llm.cold_email import draft_cold_email
 from ..models import Application, Contact, EmailDraft, Job, UserProfile, utcnow
 from ..schemas import UserProfileData
@@ -55,6 +55,8 @@ def create_draft(req: DraftRequest, session: Session = Depends(get_session)):
         )
     except LLMNotConfigured as exc:
         raise HTTPException(503, str(exc))
+    except LLMCallFailed as exc:
+        raise HTTPException(502, str(exc))
 
     draft = EmailDraft(
         contact_id=contact.id,

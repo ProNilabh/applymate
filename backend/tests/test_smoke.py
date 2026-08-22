@@ -18,6 +18,7 @@ from app.llm.cold_email import OPT_OUT_LINE, _ensure_compliance  # noqa: E402
 from app.llm.cover_letter import infer_requires_cover_letter  # noqa: E402
 from app.main import app as fastapi_app  # noqa: E402
 from app.models import Application, AppState  # noqa: E402
+from app.schemas import SearchParams  # noqa: E402
 from app.services.dedupe import dedupe_key  # noqa: E402
 from app.sources import adzuna, arbeitnow, jooble, jsearch  # noqa: E402
 from app.state_machine import TRANSITIONS, transition  # noqa: E402
@@ -119,6 +120,134 @@ def test_arbeitnow_normalize():
         "created_at": 1754006400, "slug": "s", "tags": [], "job_types": [],
     })
     assert job.remote is True and "Go services" in job.description
+
+
+# ---------------- arbeitnow client-side filtering ----------------
+# The API accepts ?search= but ignores it (a nonsense query returns the same
+# full page as an empty one) and has no location or remote filter, so every
+# part of the user's query has to be enforced client-side.
+
+def _arb_raw(title, description="", remote=False, company="X"):
+    return {
+        "title": title, "company_name": company, "location": "Berlin",
+        "remote": remote, "description": description, "url": "https://a",
+        "created_at": 1754006400, "slug": "s", "tags": [], "job_types": [],
+    }
+
+
+def test_arbeitnow_relevance_filter_drops_unrelated_roles():
+    pattern = arbeitnow._query_pattern(SearchParams(role="Data Analyst", keywords=["python"]))
+    assert arbeitnow._matches_query(arbeitnow.normalize(_arb_raw("Senior Data Analyst (m/f/d)")), pattern)
+    # matched on a keyword in the body rather than the title
+    assert arbeitnow._matches_query(
+        arbeitnow.normalize(_arb_raw("ML Engineer", "Strong Python skills")), pattern
+    )
+    assert not arbeitnow._matches_query(
+        arbeitnow.normalize(_arb_raw("Kalkulator:in Ladeinfrastruktur", "Energieinfrastruktur")), pattern
+    )
+
+
+def test_arbeitnow_relevance_respects_word_boundaries():
+    """Live regression: searching "Nurse" returned Product Designer roles whose
+    perks mention a "nursery", because matching was a bare substring test."""
+    pattern = arbeitnow._query_pattern(SearchParams(role="Nurse"))
+    assert not arbeitnow._matches_query(
+        arbeitnow.normalize(_arb_raw("Senior Product Designer", "On-site nursery for staff")), pattern
+    )
+    assert arbeitnow._matches_query(
+        arbeitnow.normalize(_arb_raw("Registered Nurse (m/f/d)")), pattern
+    )
+
+
+def test_arbeitnow_empty_query_keeps_everything():
+    """No role and no keywords means no opinion — don't filter to nothing."""
+    pattern = arbeitnow._query_pattern(SearchParams(role=""))
+    assert pattern is None
+    assert arbeitnow._matches_query(arbeitnow.normalize(_arb_raw("Anything At All")), pattern)
+
+
+class _FakeResp:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._payload
+
+
+def test_arbeitnow_remote_filter_applies_without_a_location(monkeypatch):
+    """Regression: `remote` was only honoured inside the `if params.locations`
+    branch, so a remote-only search with no city silently returned onsite roles."""
+    page1 = {"data": [
+        _arb_raw("Data Analyst", company="Onsite Co", remote=False),
+        _arb_raw("Data Analyst", company="Remote Co", remote=True),
+    ]}
+
+    def fake_get(url, params=None, timeout=None):
+        return _FakeResp(page1 if params.get("page") == 1 else {"data": []})
+
+    monkeypatch.setattr(arbeitnow.requests, "get", fake_get)
+    src = arbeitnow.ArbeitnowSource()
+
+    assert [j.company for j in src.search(SearchParams(role="Data Analyst", remote="remote"))] == ["Remote Co"]
+    assert [j.company for j in src.search(SearchParams(role="Data Analyst", remote="onsite"))] == ["Onsite Co"]
+    assert {j.company for j in src.search(SearchParams(role="Data Analyst", remote="any"))} == {"Onsite Co", "Remote Co"}
+
+
+def test_arbeitnow_search_applies_relevance_end_to_end(monkeypatch):
+    page1 = {"data": [
+        _arb_raw("Senior Data Analyst (m/f/d)", company="Relevant"),
+        _arb_raw("Product Engineer Customisable Furniture", company="Irrelevant"),
+    ]}
+
+    def fake_get(url, params=None, timeout=None):
+        return _FakeResp(page1 if params.get("page") == 1 else {"data": []})
+
+    monkeypatch.setattr(arbeitnow.requests, "get", fake_get)
+    found = arbeitnow.ArbeitnowSource().search(SearchParams(role="Data Analyst"))
+    assert [j.company for j in found] == ["Relevant"]
+
+
+# ---------------- LLM call failures surface readably ----------------
+
+def test_llm_call_failure_is_typed_and_names_the_key_to_fix(monkeypatch):
+    """A rejected key used to escape the routers as an opaque HTTP 500."""
+    from app.llm import client
+
+    class _Boom:
+        def invoke(self, _messages):
+            raise RuntimeError(
+                "Error code: 401 - {'type': 'authentication_error', "
+                "'message': 'API key is invalid.'}"
+            )
+
+    monkeypatch.setattr(client, "get_llm", lambda **kw: _Boom())
+    monkeypatch.setattr(client, "resolve_chain", lambda: ["gemini"])
+
+    with pytest.raises(client.LLMCallFailed) as err:
+        client.complete_text("sys", "user")
+    message = str(err.value)
+    assert "gemini" in message and "GEMINI_API_KEY" in message
+    # the .env-vs-OS-env precedence trap is the actual fix most of the time
+    assert "environment variable" in message
+
+
+def test_llm_rate_limit_message_points_at_fallbacks():
+    from app.llm import client
+
+    message = client._call_failed_message(RuntimeError("Error code: 429 rate limit"), ["groq"])
+    assert "fallback" in message.lower()
+
+
+def test_llm_call_failure_still_degrades_ranking_instead_of_erroring():
+    """matching.rank_all catches broad exceptions to keep the pipeline alive on
+    similarity-only scores; LLMCallFailed must stay inside that net."""
+    from app.llm.client import LLMCallFailed
+
+    assert issubclass(LLMCallFailed, Exception)
+    assert not issubclass(LLMCallFailed, HTTPException)
 
 
 # ---------------- cold-email compliance ----------------

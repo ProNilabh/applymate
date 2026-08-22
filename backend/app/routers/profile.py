@@ -10,7 +10,7 @@ from sqlmodel import Session, select
 
 from ..config import settings
 from ..db import get_session
-from ..llm.client import LLMNotConfigured
+from ..llm.client import LLMCallFailed, LLMNotConfigured
 from ..llm.cv_parser import parse_cv_text
 from ..models import UserProfile, utcnow
 from ..schemas import UserProfileData, WorkAuthorization
@@ -46,6 +46,8 @@ async def upload_cv(file: UploadFile, session: Session = Depends(get_session)):
         data, missing = parse_cv_text(raw_text)
     except LLMNotConfigured as exc:
         raise HTTPException(503, str(exc))
+    except LLMCallFailed as exc:
+        raise HTTPException(502, str(exc))
     except ValueError as exc:
         raise HTTPException(502, f"CV parsing failed: {exc}")
 

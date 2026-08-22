@@ -161,11 +161,12 @@ a letter is warranted), then pauses for your review.
 cd backend && python -m pytest tests/ -q
 ```
 
-15 offline tests, no keys needed: LLM provider auto-detection and fallback order, state-machine checkpoints (nothing can skip
+23 offline tests, no keys needed: LLM provider auto-detection and fallback order, state-machine checkpoints (nothing can skip
 your selection; `submitted` is terminal), cross-source dedupe, cover-letter
-inference (EN/DE), per-source normalizers against fixtures, opt-out
-enforcement, API boot, and a guardrail asserting **no route contains "send"
-or ends in "/submit"**.
+inference (EN/DE), per-source normalizers against fixtures, Arbeitnow's
+client-side relevance/remote filtering, readable provider-failure messages,
+opt-out enforcement, API boot, and a guardrail asserting **no route contains
+"send" or ends in "/submit"**.
 
 ## Project layout
 
@@ -195,4 +196,9 @@ docker-compose.yml      backend :8000 + frontend :5173
 - Adzuna covers ~16–19 countries (UK/EU strongest); Arbeitnow is
   Germany/EU-heavy; JSearch is the broadest. Jooble returns short snippets
   rather than full descriptions.
+- Arbeitnow's API accepts `?search=` but ignores it (a nonsense query returns
+  the same page as an empty one), and offers no location or remote filter, so
+  ApplyMate applies role, keyword, remote and city filtering client-side for
+  that source. Expect few results for roles outside its Germany/EU tech-leaning
+  inventory — that is the honest answer, not a broken search.
 - Secrets live in `.env` only (gitignored). `.env.example` documents each one.

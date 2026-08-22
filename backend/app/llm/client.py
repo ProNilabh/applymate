@@ -22,8 +22,25 @@ class LLMNotConfigured(RuntimeError):
     pass
 
 
+class LLMCallFailed(RuntimeError):
+    """A provider IS configured but the call to it failed — bad key, rate
+    limit, provider outage. Distinct from LLMNotConfigured because the fix is
+    different, and because the raw provider exception otherwise escapes the
+    routers as an opaque 500."""
+
+
 # Provider order for "auto" (first configured wins; the rest are fallbacks).
 PROVIDER_ORDER = ["anthropic", "gemini", "groq", "openrouter", "openai_compatible", "ollama"]
+
+# Which setting to point the user at when a provider rejects the credentials.
+PROVIDER_ENV_VAR = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "openai_compatible": "LLM_BASE_URL / LLM_API_KEY",
+    "ollama": "OLLAMA_BASE_URL / OLLAMA_MODEL",
+}
 
 
 def _is_configured(name: str) -> bool:
@@ -132,11 +149,41 @@ def _content_to_text(content: Any) -> str:
     return str(content)
 
 
+def _call_failed_message(exc: Exception, chain: list[str]) -> str:
+    """Turn a provider SDK exception into something a user can act on. With
+    fallbacks configured LangChain re-raises the LAST failure, so name the
+    whole chain — otherwise the message blames a provider that was only the
+    final attempt."""
+    detail = str(exc).strip() or exc.__class__.__name__
+    lowered = detail.lower()
+    tried = ", ".join(chain) or "none"
+
+    if "401" in lowered or "authentication" in lowered or "api key" in lowered:
+        keys = " / ".join(PROVIDER_ENV_VAR.get(p, p.upper()) for p in chain)
+        hint = (
+            f" The credentials were rejected — check {keys}. Note that an OS "
+            "environment variable of the same name overrides the value in "
+            ".env, so blanking it in .env alone will not take effect."
+        )
+    elif "429" in lowered or "rate limit" in lowered or "quota" in lowered:
+        hint = (
+            " That provider is rate-limited or out of quota. Configuring a "
+            "second provider makes it an automatic fallback (see README → "
+            "'LLM providers')."
+        )
+    else:
+        hint = ""
+    return f"LLM call failed (tried: {tried}). {detail[:400]}{hint}"
+
+
 def complete_text(
     system: str, user: str, max_tokens: int = 2048, temperature: float = 0.2
 ) -> str:
     llm = get_llm(max_tokens=max_tokens, temperature=temperature)
-    msg = llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])
+    try:
+        msg = llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])
+    except Exception as exc:
+        raise LLMCallFailed(_call_failed_message(exc, resolve_chain())) from exc
     return _content_to_text(msg.content).strip()
 
 
